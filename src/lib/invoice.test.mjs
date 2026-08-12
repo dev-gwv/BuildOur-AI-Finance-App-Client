@@ -1,0 +1,315 @@
+// Money-path self-check. Run: node src/lib/invoice.test.mjs
+// Expected values are taken from the real reference invoice INV-002241,
+// so a regression here means we'd bill a customer differently than before.
+import assert from "node:assert/strict";
+import { calculateInvoiceBreakup, totalsByPlatform } from "./invoiceCalc.ts";
+import { amountInWords, numberToIndianWords } from "./numberToWords.ts";
+import { looksLikeGstCertificate, parseGstCertificateText } from "./parseGstCertificate.ts";
+import { parseDeliveryOrderText } from "./parseDeliveryOrder.ts";
+import { looksLikeQuotation, parseQuotationText } from "./parseQuotation.ts";
+import { PAYMENT_METHODS, parsePaymentScreenshotText } from "./parsePaymentScreenshot.ts";
+import { invoiceEmailHtml, invoiceEmailSubject, invoiceEmailText } from "./invoiceEmail.ts";
+import { brandOf, nextInvoiceNumber } from "./brand.ts";
+import { passwordProblem } from "./password.ts";
+import { decryptSecret, encryptSecret } from "./secrets.ts";
+
+// --- GST back-calculation, matched against INV-002241 ---
+const ref = calculateInvoiceBreakup({ grossAmount: 117999, gstPercent: 18, qty: 1 });
+assert.equal(ref.subTotal, 99999.15, "subtotal");
+assert.equal(ref.cgstAmount, 8999.92, "CGST");
+assert.equal(ref.sgstAmount, 8999.92, "SGST");
+assert.equal(ref.cgstPercent, 9, "CGST %");
+assert.equal(ref.adjustment, 0.01, "rounding adjustment");
+assert.equal(ref.total, 117999, "total");
+// The parts must always add back up to what the customer pays. Rounded because
+// summing the rounded parts in binary floating point lands a hair under.
+assert.equal(
+  Math.round((ref.subTotal + ref.cgstAmount + ref.sgstAmount + ref.adjustment) * 100) / 100,
+  117999,
+  "parts must reconcile to total"
+);
+
+// --- The other live products ---
+for (const gross of [177000, 354000]) {
+  const b = calculateInvoiceBreakup({ grossAmount: gross, gstPercent: 18, qty: 1 });
+  assert.equal(b.cgstAmount, b.sgstAmount, "CGST and SGST must be equal");
+  assert.equal(
+    Math.round((b.subTotal + b.cgstAmount + b.sgstAmount + b.adjustment) * 100) / 100,
+    gross,
+    `parts must reconcile for ${gross}`
+  );
+}
+
+// --- Indian-format number words ---
+assert.equal(numberToIndianWords(117999), "One Lakh Seventeen Thousand Nine Hundred Ninety-Nine");
+assert.equal(numberToIndianWords(177000), "One Lakh Seventy-Seven Thousand");
+assert.equal(numberToIndianWords(354000), "Three Lakh Fifty-Four Thousand");
+assert.equal(numberToIndianWords(0), "Zero");
+assert.equal(numberToIndianWords(10000000), "One Crore");
+assert.match(amountInWords(117999), /^Indian Rupee .* Only$/);
+
+// --- DO "Product Price" parsing, across the formats Bajaj uses ---
+const priceRe = /Product Price\s*([\d,]+(?:\.\d{1,2})?)/;
+const parsePrice = (s) => {
+  const m = priceRe.exec(s);
+  return m ? Number(m[1].replace(/,/g, "")) : null;
+};
+assert.equal(parsePrice("A Product Price 117,999.00 117,999.00"), 117999);
+assert.equal(parsePrice("A Product Price 1,77,000 1,77,000"), 177000);
+assert.equal(parsePrice("A Product Price 354000 354000"), 354000);
+
+// --- GST certificate (Form GST REG-06) extraction ---
+// Text flattened the same way the PDF reader flattens it.
+const gstText = (
+  "Form GST REG-06 [See Rule 10(1)] Registration Certificate " +
+  "Registration Number : 27AABCU9603R1ZM " +
+  "1. Legal Name ACME TECHNOLOGIES PRIVATE LIMITED " +
+  "2. Trade Name, if any ACME TECH " +
+  "3. Constitution of Business Private Limited Company " +
+  "4. Address of Principal Place of Business 501, 5th Floor, Tower B, Cyber Heights, Andheri East, Mumbai, Maharashtra, 400069 " +
+  "5. Date of Liability 01/07/2017 " +
+  "6. Period of Validity From 01/07/2017 To Not Applicable " +
+  "7. Type of Registration Regular"
+).replace(/\s+/g, " ");
+
+const gst = parseGstCertificateText(gstText);
+assert.equal(gst.gstin, "27AABCU9603R1ZM", "GSTIN");
+assert.equal(gst.legalName, "ACME TECHNOLOGIES PRIVATE LIMITED", "legal name");
+assert.equal(gst.tradeName, "ACME TECH", "trade name");
+assert.match(gst.address, /Cyber Heights.*400069$/, "address");
+assert.ok(looksLikeGstCertificate(gstText), "should detect a GST certificate");
+
+// A certificate with no trade name must not swallow the next label.
+const noTrade = parseGstCertificateText(
+  "Registration Certificate Registration Number : 07AAJCG9243K1Z5 " +
+    "1. Legal Name SOME FIRM 2. Trade Name, if any 3. Constitution of Business Proprietorship"
+);
+assert.equal(noTrade.legalName, "SOME FIRM", "legal name without trade name");
+assert.equal(noTrade.gstin, "07AAJCG9243K1Z5", "GSTIN without trade name");
+
+// --- The two document types must not be confused with each other ---
+const doText =
+  "Bajaj Finance Limited DELIVERY ORDER DO ID: B429427477 A Product Price 117,999.00 117,999.00";
+assert.equal(parseDeliveryOrderText(doText).productPrice, 117999, "DO still parses");
+assert.equal(parseDeliveryOrderText(doText).doId, "B429427477", "DO id still parses");
+assert.ok(!/GST REG/i.test(doText), "DO sample has no GST markers");
+
+// --- Mulberry: unregistered seller, so no tax is added ---
+const noTax = calculateInvoiceBreakup({ grossAmount: 170000, gstPercent: 0, qty: 1 });
+assert.equal(noTax.subTotal, 170000, "sub total equals total when no GST");
+assert.equal(noTax.cgstAmount, 0, "no CGST");
+assert.equal(noTax.sgstAmount, 0, "no SGST");
+assert.equal(noTax.adjustment, 0, "no rounding adjustment");
+assert.equal(numberToIndianWords(170000), "One Lakh Seventy Thousand");
+
+// --- Mulberry quotation extraction, matched to the reference deck ---
+const quoteText = (
+  "The Mulberry Weddings Timeless Memories For Lifetime Events " +
+  "Event : Carnival Haldi (Both side) Location: Jim Corbett Event : Carnival Haldi Location: Jim Corbett Date : 19 Feb 2027 " +
+  "Event : Vidai ( Morning ) Location: Jim Corbett Event : Vidai Location: Jim Corbett Date : 21 Feb 2027 " +
+  "Deliverables Total Investment: INR 1,70,000/- (Team Food & Accommodation will be managed by the client.)"
+).replace(/\s+/g, " ");
+
+const quote = parseQuotationText(quoteText, "Aman & Ruchika Wedding Package (1).pdf");
+assert.ok(looksLikeQuotation(quoteText), "should detect a quotation");
+assert.equal(quote.totalAmount, 170000, "total investment");
+assert.equal(quote.clientName, "Aman & Ruchika", "client name from file name");
+assert.equal(quote.firstEventDate, "2027-02-19", "first event date");
+// The same event appears twice per slide with a different suffix — keep one.
+assert.deepEqual(quote.events, ["Carnival Haldi (Both side)", "Vidai ( Morning )"], "deduped events");
+
+// Balance owed is whatever the payments don't cover.
+const paid = [50000, 20000].reduce((a, b) => a + b, 0);
+assert.equal(Math.round((170000 - paid) * 100) / 100, 100000, "balance after part payments");
+
+// --- What arrived on each platform ---
+const split = totalsByPlatform([
+  { amount: 50000, method: "PhonePe" },
+  { amount: 20000, method: "GPay" },
+  { amount: 30000, method: "PhonePe" },
+  { amount: 5000, method: null },
+  { amount: 2500, method: "  " },
+]);
+assert.deepEqual(
+  split,
+  [
+    ["PhonePe", 80000],
+    ["GPay", 20000],
+    ["Not recorded", 7500],
+  ],
+  "instalments group by platform, largest first"
+);
+// Every rupee taken must survive the grouping, or the split silently disagrees
+// with the Received figure sitting right above it.
+assert.equal(
+  split.reduce((sum, [, amt]) => sum + amt, 0),
+  107500,
+  "platform split must reconcile to the total received"
+);
+// Paise must not drift when instalments accumulate.
+assert.deepEqual(
+  totalsByPlatform([
+    { amount: 0.1, method: "GPay" },
+    { amount: 0.2, method: "GPay" },
+  ]),
+  [["GPay", 0.3]],
+  "no floating-point drift across instalments"
+);
+assert.deepEqual(totalsByPlatform([]), [], "no payments means no platform rows");
+
+// --- Payment screenshot reading (OCR output is messy, so be forgiving) ---
+const phonepe = parsePaymentScreenshotText(
+  "PhonePe Payment Successful ₹10,000 To The Mulberry Weddings 12 Aug 2026 UPI Transaction ID T2608121234567890"
+);
+assert.equal(phonepe.amount, 10000, "PhonePe amount");
+assert.equal(phonepe.method, "PhonePe", "PhonePe detected");
+assert.equal(phonepe.paidOn, "2026-08-12", "PhonePe date");
+assert.equal(phonepe.reference, "T2608121234567890", "PhonePe reference");
+
+const gpay = parsePaymentScreenshotText("Google Pay ₹1,60,000 Completed 20/08/2026 UPI transaction ID 987654321012");
+assert.equal(gpay.amount, 160000, "GPay amount");
+assert.equal(gpay.method, "GPay", "GPay detected");
+assert.equal(gpay.paidOn, "2026-08-20", "GPay numeric date");
+
+// "Rs." with no symbol, and Paytm.
+const paytm = parsePaymentScreenshotText("Paytm Paid Rs. 25000 successfully");
+assert.equal(paytm.amount, 25000, "Paytm amount");
+assert.equal(paytm.method, "Paytm", "Paytm detected");
+
+// Nothing recognisable must not invent a value.
+const junk = parsePaymentScreenshotText("blurry screenshot with no useful text");
+assert.equal(junk.amount, null, "no amount invented");
+assert.equal(junk.method, null, "no method invented");
+
+// A platform a screenshot can fill in must also be one the user could have
+// picked. If the two lists drift, the same platform's takings split across two
+// spellings and the per-platform totals quietly stop adding up.
+assert.equal(new Set(PAYMENT_METHODS).size, PAYMENT_METHODS.length, "no duplicate platforms");
+for (const detected of [phonepe.method, gpay.method, paytm.method]) {
+  assert.ok(PAYMENT_METHODS.includes(detected), `${detected} must be an offered platform`);
+}
+const bank = parsePaymentScreenshotText("NEFT credited to your account Rs. 50000");
+assert.equal(bank.method, "Bank transfer", "NEFT reads as a bank transfer");
+assert.ok(PAYMENT_METHODS.includes(bank.method), "bank transfer must be an offered platform");
+
+// --- Seller identity now comes from the company row, not from source code ---
+/** A company row with the columns brandOf() reads, overridable per test. */
+const companyRow = (over = {}) => ({
+  id: "c1",
+  name: "Short Name",
+  legalName: "Short Name Private Limited",
+  addressLines: ["Street", "City"],
+  gstRegistered: true,
+  gstin: "07AAJCG9243K1Z5",
+  cin: null,
+  placeOfSupply: "Delhi (07)",
+  logoDataUri: null,
+  documentTitle: "Tax Invoice",
+  invoicePrefix: "INV-",
+  invoiceStartNumber: 2242,
+  terms: null,
+  notes: null,
+  signatureDataUri: null,
+  headerColor: "#4338ca",
+  accentColor: "#c7d2fe",
+  bankAccountName: null,
+  bankAccountNumber: null,
+  bankIfsc: null,
+  bankAccountType: null,
+  bankName: null,
+  settleOnIssue: false,
+  settlementLabel: null,
+  ...over,
+});
+
+const registered = brandOf(companyRow());
+assert.equal(registered.name, "Short Name Private Limited", "legal name is printed when set");
+assert.equal(brandOf(companyRow({ legalName: null })).name, "Short Name", "falls back to short name");
+assert.equal(registered.bank, null, "no bank block without an account name");
+assert.ok(
+  brandOf(companyRow({ bankAccountName: "Acct" })).bank?.accountName === "Acct",
+  "bank block appears once an account name is set"
+);
+
+// The one rule that must never be bypassed: an unregistered seller shows no
+// GSTIN, even if a stale one is still sitting in the row.
+const unregistered = brandOf(companyRow({ gstRegistered: false }));
+assert.equal(unregistered.gstin, null, "unregistered seller must not show a GSTIN");
+
+// --- Numbering continues each company's own series ---
+assert.equal(nextInvoiceNumber(registered, "INV-002241"), "INV-002242", "continues from the last number");
+assert.equal(nextInvoiceNumber(registered, null), "INV-002242", "first invoice uses the configured start");
+assert.equal(
+  nextInvoiceNumber(brandOf(companyRow({ invoicePrefix: "MW/", invoiceStartNumber: 1121 })), null),
+  "MW/001121",
+  "prefix and start number are per company"
+);
+
+// --- Invoice email renders for a registered and an unregistered seller ---
+for (const brand of [registered, unregistered]) {
+  const data = {
+    brand,
+    invoiceNumber: "INV-000001",
+    customerName: "Test <script>",
+    invoiceDate: "2026-08-06",
+    dueDate: "2026-08-06",
+    itemDescription: "Service Package",
+    total: 170000,
+    amountPaid: 10000,
+    notes: "Thanks!",
+    terms: "Terms here",
+  };
+  const label = brand.gstRegistered ? "registered" : "unregistered";
+  const html = invoiceEmailHtml(data);
+  assert.ok(html.includes("INV-000001"), `${label}: invoice number in email`);
+  assert.ok(html.includes("1,60,000"), `${label}: balance in email`);
+  assert.ok(!html.includes("<script>"), `${label}: customer name must be escaped`);
+  assert.ok(invoiceEmailSubject(data).includes("INV-000001"), `${label}: subject`);
+  assert.ok(invoiceEmailText(data).includes("Balance due"), `${label}: plain-text part`);
+}
+
+// An unregistered seller must not leak GST wording into the email.
+assert.ok(
+  !/GSTIN/.test(
+    invoiceEmailHtml({
+      brand: unregistered,
+      invoiceNumber: "X",
+      customerName: "A",
+      invoiceDate: "2026-08-06",
+      dueDate: "2026-08-06",
+      itemDescription: "Y",
+      total: 100,
+      amountPaid: 0,
+    })
+  ),
+  "no GSTIN on an unregistered seller's email"
+);
+
+// --- Stored credentials must survive a round trip, and not be readable
+// --- without the key. A silent failure here means the customer's SMTP
+// --- password comes back as garbage on the next send.
+process.env.AUTH_SECRET = "test-secret-at-least-32-characters-long!";
+const stored = encryptSecret("hunter2-the-smtp-password");
+assert.notEqual(stored, "hunter2-the-smtp-password", "must not be stored in clear text");
+assert.ok(!stored.includes("hunter2"), "plaintext must not appear in the stored value");
+assert.equal(decryptSecret(stored), "hunter2-the-smtp-password", "round trip");
+// Random IV per call, so the same password twice doesn't produce a matching
+// ciphertext an observer could correlate.
+assert.notEqual(encryptSecret("same"), encryptSecret("same"), "IV must be random");
+assert.equal(decryptSecret(null), null, "nothing stored means nothing to read");
+assert.equal(decryptSecret("garbage"), null, "unparseable value returns null, not a throw");
+// Tampering must be detected rather than silently yielding wrong bytes.
+assert.equal(decryptSecret(stored.slice(0, -4) + "AAAA"), null, "GCM tag rejects tampering");
+
+// A rotated AUTH_SECRET makes old values unreadable — the app must carry on
+// and ask for them again rather than failing every request.
+process.env.AUTH_SECRET = "a-completely-different-secret-of-length-32";
+assert.equal(decryptSecret(stored), null, "rotated key returns null instead of throwing");
+
+// --- A password policy that would let "changeme" through is no policy ---
+assert.equal(passwordProblem("correct horse battery staple"), null, "a long passphrase is fine");
+assert.ok(passwordProblem("short"), "too short is rejected");
+assert.ok(passwordProblem("changeme12345"), "a common password is rejected");
+assert.ok(passwordProblem("aaaaaaaaaaaaaa"), "no variety is rejected");
+
+console.log("All invoice money-path checks passed.");

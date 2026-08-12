@@ -1,0 +1,266 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Get a free hosted Postgres database in seconds: `npx create-db`
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  ADMIN
+  MEMBER
+}
+
+model User {
+  id           String          @id @default(cuid())
+  name         String
+  email        String          @unique
+  passwordHash String
+  role         Role            @default(MEMBER)
+  createdAt    DateTime        @default(now())
+  companies    CompanyMember[]
+  expenses     Expense[]
+  invoices     Invoice[]
+}
+
+/// The tenant root, and also the billing identity printed on an invoice.
+/// One deployment can host several — a group that trades under more than one
+/// name gives each its own row, and membership decides who sees which.
+model Company {
+  id                String   @id @default(cuid())
+  name              String
+  defaultGstPercent Float    @default(18)
+  createdAt         DateTime @default(now())
+
+  // --- Seller identity printed on the invoice ---------------------------
+  /// Registered name, when it differs from the short name used in the app.
+  legalName    String?
+  addressLines String[] @default([])
+  /// A GST-registered seller shows a CGST/SGST breakup; an unregistered one
+  /// must not, and may not title the document "Tax Invoice".
+  gstRegistered Boolean @default(false)
+  gstin         String?
+  /// Corporate identity number, printed beside the GSTIN when present.
+  cin           String?
+  placeOfSupply String?
+  logoDataUri   String?
+
+  // --- Invoice document defaults ----------------------------------------
+  documentTitle      String  @default("Invoice")
+  invoicePrefix      String  @default("INV-")
+  /// Where this business's numbering series starts, so an existing series can
+  /// be continued rather than restarted at one.
+  invoiceStartNumber Int     @default(1)
+  terms              String?
+  notes              String?
+  signatureDataUri   String?
+  headerColor        String  @default("#4f46e5")
+  accentColor        String  @default("#c7d2fe")
+
+  // --- Bank block, printed only when an account name is filled in --------
+  bankAccountName   String?
+  bankAccountNumber String?
+  bankIfsc          String?
+  bankAccountType   String?
+  bankName          String?
+
+  /// True when a sale is disbursed in full the moment the invoice is raised
+  /// (financed sales), false when the balance is collected in instalments.
+  settleOnIssue   Boolean @default(false)
+  /// How that automatic first payment is labelled, e.g. "Bajaj Finance disbursement".
+  settlementLabel String?
+
+  // --- Covering email ---------------------------------------------------
+  /// Null falls back to the built-in wording in src/lib/emailTemplate.ts.
+  emailSubject String?
+  emailBody    String?
+
+  members    CompanyMember[]
+  gateways   Gateway[]
+  categories Category[]
+  expenses   Expense[]
+  invoices   Invoice[]
+  catalog    ItemCatalogEntry[]
+}
+
+model CompanyMember {
+  id        String  @id @default(cuid())
+  userId    String
+  companyId String
+  user      User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, companyId])
+}
+
+model Gateway {
+  id            String    @id @default(cuid())
+  companyId     String
+  name          String
+  chargePercent Float
+  createdAt     DateTime  @default(now())
+  company       Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  expenses      Expense[]
+}
+
+model Category {
+  id        String    @id @default(cuid())
+  companyId String
+  name      String
+  createdAt DateTime  @default(now())
+  company   Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  expenses  Expense[]
+
+  @@unique([companyId, name])
+}
+
+model Expense {
+  id                  String   @id @default(cuid())
+  companyId           String
+  categoryId          String
+  gatewayId           String?
+  description         String?
+  date                DateTime
+  grossAmount         Float
+  gatewayChargePercent Float   @default(0)
+  gatewayChargeAmount Float    @default(0)
+  gstPercent          Float    @default(0)
+  gstAmount           Float    @default(0)
+  netAmount           Float
+  screenshotPath      String?
+  createdById         String
+  createdAt           DateTime @default(now())
+
+  company    Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  category   Category  @relation(fields: [categoryId], references: [id])
+  gateway    Gateway?  @relation(fields: [gatewayId], references: [id])
+  createdBy  User      @relation(fields: [createdById], references: [id])
+
+  @@index([companyId, date])
+}
+
+// Invoices raised by a company, from an uploaded delivery order, a customer's
+// GST certificate, or a quotation deck. The seller details printed on the
+// document come from the owning Company row.
+model Invoice {
+  id              String       @id @default(cuid())
+  companyId       String
+  invoiceNumber   String
+  invoiceDate     DateTime
+  dueDate         DateTime
+  customerName    String
+  customerAddress String
+  /** Where the invoice gets emailed; captured on the upload screen. */
+  customerEmail   String?
+  /** When the invoice was last emailed out, so the UI can show it's been sent. */
+  emailSentAt     DateTime?
+  /** Present when the invoice was raised from a customer's GST certificate (B2B). */
+  customerGstin   String?
+  placeOfSupply   String
+  itemDescription String
+  hsnSac          String
+  qty             Float     @default(1)
+  grossAmount     Float
+  gstPercent      Float     @default(18)
+  notes           String?
+  terms           String?
+  doId            String?
+  doDate          DateTime?
+  doFilePath      String?
+  createdById     String
+  createdAt       DateTime  @default(now())
+
+  company   Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  createdBy User      @relation(fields: [createdById], references: [id])
+  payments  Payment[]
+
+  /// Numbering series is per company, so two businesses on one deployment can
+  /// both run an INV-000001 without colliding.
+  @@unique([companyId, invoiceNumber])
+  @@index([companyId, createdAt])
+}
+
+/// Money actually received against an invoice. Wedding work is paid in
+/// instalments, so the balance due is whatever the payments don't yet cover.
+model Payment {
+  id        String   @id @default(cuid())
+  invoiceId String
+  amount    Float
+  paidOn    DateTime
+  method    String?
+  note      String?
+  /// Screenshot or receipt for the transfer, stored like expense proofs.
+  proofPath String?
+  createdAt DateTime @default(now())
+
+  invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  @@index([invoiceId])
+}
+
+// Maps a delivery order's exact loan amount to the item that was actually
+// sold, since a financier's delivery order never names the product — only its
+// price. Scoped per company: two businesses can map the same figure to
+// different products.
+model ItemCatalogEntry {
+  id              String   @id @default(cuid())
+  companyId       String
+  amount          Float
+  itemDescription String
+  hsnSac          String
+  createdAt       DateTime @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, amount])
+}
+
+/// Deployment-wide credentials the operator can change from Settings without a
+/// redeploy. Single row, id = "default".
+///
+/// DATABASE_URL and AUTH_SECRET are deliberately absent: the app needs the
+/// first to read this table at all, and the second to verify the session of
+/// whoever is asking. Those two remain environment variables by necessity.
+///
+/// Secrets here are encrypted at rest (see src/lib/secrets.ts) so a database
+/// dump doesn't hand over the mail password and storage key in clear text.
+model AppSettings {
+  id String @id
+
+  // --- Outgoing mail ----------------------------------------------------
+  smtpHost     String?
+  smtpPort     Int?
+  smtpUser     String?
+  /// Encrypted.
+  smtpPassword String?
+  smtpFrom     String?
+
+  // --- File storage -----------------------------------------------------
+  supabaseUrl        String?
+  /// Encrypted. The service-role key bypasses row-level security, so it is
+  /// write-only from the UI and never sent back to a browser.
+  supabaseServiceKey String?
+  storageBucket      String?
+
+  updatedAt DateTime @updatedAt
+}
+
+/// Short-lived counters for anything that needs throttling — failed sign-ins,
+/// upload-URL minting. Kept in the database rather than in memory because
+/// serverless instances are short-lived and don't share state: an in-process
+/// counter would reset every cold start and stop nothing.
+model RateLimit {
+  id String @id @default(cuid())
+  /// Scoped so one counter can't be confused with another, e.g.
+  /// "login:someone@example.com" or "upload:<userId>".
+  key       String
+  createdAt DateTime @default(now())
+
+  @@index([key, createdAt])
+}
